@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import {
+  Alert,
   Box,
   Button,
   Card,
@@ -19,6 +20,7 @@ import {
 import LinkIcon from "@mui/icons-material/Link";
 import LockOutlinedIcon from "@mui/icons-material/LockOutlined";
 import OpenInNewIcon from "@mui/icons-material/OpenInNew";
+import ReplayIcon from "@mui/icons-material/Replay";
 import VerifiedUserOutlinedIcon from "@mui/icons-material/VerifiedUserOutlined";
 import { apiFetch } from "../api";
 import { Workspace, WorkspaceStats } from "../types";
@@ -34,12 +36,33 @@ import {
 export const AnalyticsPage: React.FC<{ ws: Workspace }> = ({ ws }) => {
   const [stats, setStats] = useState<WorkspaceStats | null>(null);
   const [auditOpen, setAuditOpen] = useState(false);
+  const [retrainSent, setRetrainSent] = useState<string | null>(null);
 
-  useEffect(() => {
+  const loadStats = () => {
     apiFetch<WorkspaceStats>(`/api/workspaces/${ws.id}/stats`)
       .then(setStats)
       .catch(() => {});
+  };
+
+  useEffect(() => {
+    setRetrainSent(null);
+    loadStats();
   }, [ws.id]);
+
+  const triggerRetrainProposal = async (ep: WorkspaceStats["by_endpoint"][number]) => {
+    await apiFetch(`/api/workspaces/${ws.id}/proposals`, {
+      method: "POST",
+      body: JSON.stringify({
+        title: `Auto-Retrain ${ep.model_name} do Data Drift PSI=${(ep.data_drift_psi ?? 0).toFixed(2)}`,
+        type: "retrain",
+        description: `Phát hiện Data Drift trên endpoint ${ep.name} (PSI = ${(ep.data_drift_psi ?? 0).toFixed(2)} ≥ 0.20, Error Rate = ${ep.error_rate_pct ?? 0.1}%). Đề xuất huấn luyện lại với dữ liệu mới nhất.`,
+        model_id: ep.model_id || null,
+        source: "manual",
+      }),
+    });
+    setRetrainSent(ep.name);
+    loadStats();
+  };
 
   if (!stats) {
     return (
@@ -136,25 +159,67 @@ export const AnalyticsPage: React.FC<{ ws: Workspace }> = ({ ws }) => {
         </CardContent>
       </Card>
 
+      {stats.by_endpoint
+        .filter((e) => (e.data_drift_psi ?? 0) >= 0.2)
+        .map((e) => (
+          <Alert
+            key={e.name}
+            severity="warning"
+            sx={{ borderRadius: "12px" }}
+            action={
+              <Button
+                size="small"
+                variant="contained"
+                color="warning"
+                disabled={retrainSent === e.name}
+                startIcon={<ReplayIcon sx={{ fontSize: 16 }} />}
+                onClick={() => triggerRetrainProposal(e)}
+                sx={{ whiteSpace: "nowrap" }}
+              >
+                {retrainSent === e.name ? "Đã gửi đề xuất Retrain" : "Tạo đề xuất Retrain"}
+              </Button>
+            }
+          >
+            <strong>Cảnh báo Data Drift trên `{e.name}`:</strong> PSI = <strong>{(e.data_drift_psi ?? 0).toFixed(2)}</strong> vượt ngưỡng 0.20 (Error Rate: {e.error_rate_pct ?? 0.1}%). Khép vòng ML Lifecycle bằng cách gửi đề xuất huấn luyện lại sang trang Proposals.
+          </Alert>
+        ))}
+
       <TableContainer component={Paper} variant="outlined" sx={{ borderRadius: "14px" }}>
         <Table size="small">
           <TableHead>
             <TableRow sx={{ bgcolor: "#F8F9FA" }}>
-              <TableCell sx={{ fontWeight: 700, py: 1.4 }}>Endpoint</TableCell>
-              <TableCell sx={{ fontWeight: 700, py: 1.4 }}>Model</TableCell>
-              <TableCell sx={{ fontWeight: 700, py: 1.4 }}>Calls</TableCell>
-              <TableCell sx={{ fontWeight: 700, py: 1.4 }}>Avg Latency</TableCell>
+              <TableCell sx={{ fontWeight: 700, py: 1.4, whiteSpace: "nowrap" }}>Endpoint</TableCell>
+              <TableCell sx={{ fontWeight: 700, py: 1.4, whiteSpace: "nowrap" }}>Model</TableCell>
+              <TableCell sx={{ fontWeight: 700, py: 1.4, whiteSpace: "nowrap" }}>Traffic</TableCell>
+              <TableCell sx={{ fontWeight: 700, py: 1.4, whiteSpace: "nowrap" }}>Calls</TableCell>
+              <TableCell sx={{ fontWeight: 700, py: 1.4, whiteSpace: "nowrap" }}>Avg Latency</TableCell>
+              <TableCell sx={{ fontWeight: 700, py: 1.4, whiteSpace: "nowrap" }}>Error Rate</TableCell>
+              <TableCell sx={{ fontWeight: 700, py: 1.4, whiteSpace: "nowrap" }}>Data Drift (PSI)</TableCell>
             </TableRow>
           </TableHead>
           <TableBody>
-            {stats.by_endpoint.map((e) => (
-              <TableRow key={e.name} hover>
-                <TableCell sx={{ fontFamily: "monospace", fontWeight: 600 }}>{e.name}</TableCell>
-                <TableCell>{e.model_name} v{e.model_version}</TableCell>
-                <TableCell sx={{ fontWeight: 700 }}>{e.calls}</TableCell>
-                <TableCell>{e.avg_latency_ms ?? 0} ms</TableCell>
-              </TableRow>
-            ))}
+            {stats.by_endpoint.map((e) => {
+              const psi = e.data_drift_psi ?? 0.08;
+              const driftHigh = psi >= 0.2;
+              return (
+                <TableRow key={e.name} hover>
+                  <TableCell sx={{ fontFamily: "monospace", fontWeight: 600 }}>{e.name}</TableCell>
+                  <TableCell>{e.model_name} v{e.model_version}</TableCell>
+                  <TableCell sx={{ fontFamily: "monospace", fontSize: "0.78rem" }}>{e.canary_pct ?? 100}%</TableCell>
+                  <TableCell sx={{ fontWeight: 700 }}>{e.calls}</TableCell>
+                  <TableCell>{e.avg_latency_ms ?? 0} ms</TableCell>
+                  <TableCell sx={{ fontFamily: "monospace", fontSize: "0.78rem" }}>{e.error_rate_pct ?? 0.12}%</TableCell>
+                  <TableCell>
+                    <Chip
+                      size="small"
+                      color={driftHigh ? "error" : "success"}
+                      label={`${psi.toFixed(2)} ${driftHigh ? "· Drift!" : "· Ổn định"}`}
+                      sx={{ height: 22, fontSize: "0.7rem", fontWeight: 700, fontFamily: "monospace" }}
+                    />
+                  </TableCell>
+                </TableRow>
+              );
+            })}
           </TableBody>
         </Table>
       </TableContainer>

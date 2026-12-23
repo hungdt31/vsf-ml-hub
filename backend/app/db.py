@@ -112,6 +112,23 @@ CREATE TABLE IF NOT EXISTS knowledge_docs (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL);
 
+CREATE TABLE IF NOT EXISTS training_jobs (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    dataset_id TEXT,
+    notebook_id TEXT,
+    framework TEXT NOT NULL,
+    environment TEXT NOT NULL DEFAULT 'python-3.12 · sklearn-1.5 · xgboost-2.1',
+    hyperparams_json TEXT NOT NULL DEFAULT '{}',
+    metrics_json TEXT NOT NULL DEFAULT '{}',
+    rai_scorecard_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'succeeded',
+    duration_s REAL NOT NULL DEFAULT 12.4,
+    registered_model_id TEXT,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, workspace_id TEXT, actor_id TEXT NOT NULL, action TEXT NOT NULL,
     detail_json TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL, created_at TEXT NOT NULL);
@@ -190,12 +207,49 @@ class Database:
             for col_name, col_def in migrations:
                 if col_name not in t_cols:
                     c.execute(f"ALTER TABLE copilot_traces ADD COLUMN {col_name} {col_def}")
+
+            # Auto-migrate ML Lifecycle columns (Datasets, Notebooks, Models, Endpoints)
+            ds_cols = {r["name"] for r in c.execute("PRAGMA table_info(datasets)").fetchall()}
+            for col_name, col_def in [
+                ("version", "TEXT NOT NULL DEFAULT 'v1.0'"),
+                ("null_rate_pct", "REAL NOT NULL DEFAULT 0.4"),
+                ("freshness", "TEXT NOT NULL DEFAULT 'fresh'"),
+            ]:
+                if col_name not in ds_cols:
+                    c.execute(f"ALTER TABLE datasets ADD COLUMN {col_name} {col_def}")
+
+            nb_cols = {r["name"] for r in c.execute("PRAGMA table_info(notebooks)").fetchall()}
+            for col_name, col_def in [
+                ("environment", "TEXT NOT NULL DEFAULT 'python-3.12 · sklearn-1.5 · xgboost-2.1'"),
+                ("code_version", "INTEGER NOT NULL DEFAULT 1"),
+            ]:
+                if col_name not in nb_cols:
+                    c.execute(f"ALTER TABLE notebooks ADD COLUMN {col_name} {col_def}")
+
+            m_cols = {r["name"] for r in c.execute("PRAGMA table_info(models)").fetchall()}
+            for col_name, col_def in [
+                ("training_job_id", "TEXT"),
+                ("rai_scorecard_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ]:
+                if col_name not in m_cols:
+                    c.execute(f"ALTER TABLE models ADD COLUMN {col_name} {col_def}")
+
+            ep_cols = {r["name"] for r in c.execute("PRAGMA table_info(endpoints)").fetchall()}
+            for col_name, col_def in [
+                ("previous_model_id", "TEXT"),
+                ("canary_pct", "INTEGER NOT NULL DEFAULT 100"),
+                ("data_drift_psi", "REAL NOT NULL DEFAULT 0.08"),
+                ("error_rate_pct", "REAL NOT NULL DEFAULT 0.12"),
+            ]:
+                if col_name not in ep_cols:
+                    c.execute(f"ALTER TABLE endpoints ADD COLUMN {col_name} {col_def}")
         if seed:
-            from app.seed import seed_if_empty, seed_knowledge_if_empty, seed_pnls_if_empty
+            from app.seed import seed_if_empty, seed_knowledge_if_empty, seed_lifecycle_if_missing, seed_pnls_if_empty
 
             seed_if_empty(self)
             seed_pnls_if_empty(self)
             seed_knowledge_if_empty(self)
+            seed_lifecycle_if_missing(self)
 
     def create_session(self, user_id: str, ttl_hours: int = 72) -> str:
         token = secrets.token_urlsafe(32)

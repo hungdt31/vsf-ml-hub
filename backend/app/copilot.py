@@ -36,15 +36,19 @@ Chỉ trả về JSON hợp lệ:
 
 def build_context(db: Database, ws_id: str) -> dict[str, Any]:
     datasets = db.all(
-        "SELECT id, name, description, row_count, size_mb, pii_level, source FROM datasets WHERE workspace_id=? ORDER BY created_at DESC",
+        "SELECT id, name, version, description, row_count, size_mb, pii_level, null_rate_pct, freshness, source FROM datasets WHERE workspace_id=? ORDER BY created_at DESC",
         (ws_id,),
     )
     models = db.all(
-        "SELECT id, name, version, stage, task, description, metrics_json, created_at FROM models WHERE workspace_id=? ORDER BY name, version DESC",
+        "SELECT id, name, version, stage, task, description, dataset_id, notebook_id, training_job_id, metrics_json, rai_scorecard_json, created_at FROM models WHERE workspace_id=? ORDER BY name, version DESC",
+        (ws_id,),
+    )
+    training_jobs = db.all(
+        "SELECT id, name, framework, environment, hyperparams_json, metrics_json, status, duration_s, registered_model_id, created_at FROM training_jobs WHERE workspace_id=? ORDER BY created_at DESC LIMIT 8",
         (ws_id,),
     )
     endpoints = db.all(
-        "SELECT e.name, e.status, m.name AS model_name, m.version AS model_version, "
+        "SELECT e.name, e.status, e.canary_pct, e.data_drift_psi, e.error_rate_pct, m.name AS model_name, m.version AS model_version, "
         "(SELECT COUNT(*) FROM inference_logs l WHERE l.endpoint_id=e.id) AS total_calls, "
         "(SELECT ROUND(AVG(latency_ms),1) FROM inference_logs l WHERE l.endpoint_id=e.id) AS avg_latency_ms "
         "FROM endpoints e JOIN models m ON m.id=e.model_id WHERE e.workspace_id=?",
@@ -54,7 +58,7 @@ def build_context(db: Database, ws_id: str) -> dict[str, Any]:
         "SELECT title, type, status, description FROM proposals WHERE workspace_id=? ORDER BY created_at DESC LIMIT 8",
         (ws_id,),
     )
-    notebooks = db.all("SELECT title, description FROM notebooks WHERE workspace_id=?", (ws_id,))
+    notebooks = db.all("SELECT title, description, environment, code_version FROM notebooks WHERE workspace_id=?", (ws_id,))
     knowledge = db.all(
         "SELECT id, title, category, content, "
         "CASE WHEN workspace_id IS NULL THEN 'global' ELSE 'workspace' END AS scope "
@@ -65,6 +69,7 @@ def build_context(db: Database, ws_id: str) -> dict[str, Any]:
     return {
         "datasets": datasets,
         "models": models,
+        "training_jobs": training_jobs,
         "endpoints": endpoints,
         "proposals": proposals,
         "notebooks": notebooks,

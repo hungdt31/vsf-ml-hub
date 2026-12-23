@@ -470,3 +470,75 @@ def test_context_rail_spotlighting_hardening():
     assert any(f["category"] == "CONTEXT_OWASP_LLM02_SECRET_DETECTED" for f in ctx_findings)
     assert any("datasets[gsm_partner_feed].description" in f["detail"] for f in ctx_findings)
 
+
+def test_azure_ml_lifecycle_jobs_rai_batch_traffic_rollback_and_drift(client: TestClient):
+    # 1. Dataset Quality & Sample Preview
+    val = client.post("/api/workspaces/ws-gsm/datasets/ds-gsm-trips/validate", headers={"X-User-Id": "u-gsm-an"})
+    assert val.status_code == 200
+    assert val.json()["quality_score"] >= 80
+    assert len(val.json()["sample_rows"]) == 4
+
+    # 2. Submit Training Job -> Auto-register Model with full Lineage & RAI Scorecard
+    job = client.post(
+        "/api/workspaces/ws-gsm/jobs",
+        headers={"X-User-Id": "u-gsm-an"},
+        json={
+            "name": "exp-gsm-lifecycle-test",
+            "dataset_id": "ds-gsm-trips",
+            "notebook_id": "nb-gsm-train",
+            "framework": "XGBoost 2.1",
+            "hyperparams": {"learning_rate": 0.04, "max_depth": 7, "n_estimators": 600},
+            "auto_register_model": True,
+        },
+    )
+    assert job.status_code == 200
+    reg_mid = job.json()["registered_model_id"]
+    assert reg_mid
+
+    models = client.get("/api/workspaces/ws-gsm/models", headers={"X-User-Id": "u-gsm-an"}).json()
+    new_m = next(m for m in models if m["id"] == reg_mid)
+    assert new_m["dataset_name"] == "gsm_trip_demand_2026"
+    assert new_m["training_job_name"] == "exp-gsm-lifecycle-test"
+    assert new_m["rai_scorecard"]["overall_status"] == "PASS"
+
+    # 3. Batch Inference scoring
+    batch = client.post(
+        "/api/workspaces/ws-gsm/endpoints/ep-gsm-demand/batch-predict",
+        headers={"X-User-Id": "u-gsm-an"},
+        json={
+            "rows": [
+                {"pickup_hour": 8, "is_weekend": 0, "temperature_c": 27, "rain_mm": 0},
+                {"pickup_hour": 18, "is_weekend": 1, "temperature_c": 30, "rain_mm": 8},
+            ]
+        },
+    )
+    assert batch.status_code == 200
+    assert batch.json()["row_count"] == 2
+
+    # 4. Stats shows Data Drift PSI -> Approve Deploy resets Drift -> Traffic Split & Rollback
+    stats = client.get("/api/workspaces/ws-gsm/stats", headers={"X-User-Id": "u-gsm-lead"}).json()
+    ep_stat = next(e for e in stats["by_endpoint"] if e["endpoint_id"] == "ep-gsm-demand")
+    assert ep_stat["data_drift_psi"] >= 0.20
+
+    # Member cannot adjust Traffic Split (403); Team Lead can (200)
+    assert client.post("/api/workspaces/ws-gsm/endpoints/ep-gsm-demand/traffic", headers={"X-User-Id": "u-gsm-an"}, json={"canary_pct": 50}).status_code == 403
+    tr = client.post("/api/workspaces/ws-gsm/endpoints/ep-gsm-demand/traffic", headers={"X-User-Id": "u-gsm-lead"}, json={"canary_pct": 50})
+    assert tr.status_code == 200
+    assert tr.json()["canary_pct"] == 50
+
+    # Approve deploy of new model -> sets previous_model_id & allows 1-click Rollback
+    prop = client.post(
+        "/api/workspaces/ws-gsm/proposals",
+        headers={"X-User-Id": "u-gsm-an"},
+        json={"title": "Deploy newly trained model", "type": "deploy_model", "description": "Deploy from job", "model_id": reg_mid},
+    ).json()
+    rev = client.post(
+        f"/api/workspaces/ws-gsm/proposals/{prop['id']}/review",
+        headers={"X-User-Id": "u-gsm-lead"},
+        json={"decision": "approved", "comment": "RAI & metrics verified"},
+    )
+    assert rev.status_code == 200
+    rb = client.post("/api/workspaces/ws-gsm/endpoints/ep-gsm-demand/rollback", headers={"X-User-Id": "u-gsm-lead"})
+    assert rb.status_code == 200
+
+

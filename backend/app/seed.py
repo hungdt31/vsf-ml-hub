@@ -315,3 +315,124 @@ def seed_knowledge_if_empty(db: "Database") -> None:
             "created_at": _ago(10),
             "updated_at": _ago(2),
         })
+
+
+def seed_lifecycle_if_missing(db: "Database") -> None:
+    """Populate Azure ML Lifecycle metadata (Training Jobs, RAI Scorecards, Dataset versions, Drift PSI) idempotently."""
+    # 1. Populate dataset versions & freshness
+    for ds_id, ver, null_pct, fresh in [
+        ("ds-gsm-trips", "v2.4", 0.3, "fresh"),
+        ("ds-gsm-weather", "v3.1", 0.1, "fresh"),
+        ("ds-vf-bms", "v1.9", 0.6, "fresh"),
+        ("ds-vp-book", "v1.4", 1.2, "stale"),
+    ]:
+        db.run(
+            "UPDATE datasets SET version = ?, null_rate_pct = ?, freshness = ? WHERE id = ? AND version = 'v1.0'",
+            (ver, null_pct, fresh, ds_id),
+        )
+
+    # 2. Populate RAI Scorecards for models missing one
+    rai_by_task = {
+        "gsm": {
+            "overall_status": "PASS",
+            "fairness_disparity": 0.024,
+            "explainability_method": "SHAP TreeExplainer",
+            "feature_importance": [
+                {"feature": "pickup_hour", "weight": 0.39},
+                {"feature": "rain_mm", "weight": 0.28},
+                {"feature": "is_weekend", "weight": 0.19},
+                {"feature": "temperature_c", "weight": 0.14},
+            ],
+            "checks": [
+                {"name": "Accuracy vs Production Baseline", "status": "PASS", "detail": "RMSE đạt ngưỡng mục tiêu (< 5.0)"},
+                {"name": "Regional Fairness (HN vs HCM)", "status": "PASS", "detail": "Demographic Parity Diff = 0.024 (≤ 0.05)"},
+                {"name": "PII & Leakage Verification", "status": "PASS", "detail": "0 cột PII thô trong tập feature"},
+            ],
+        },
+        "vinfast": {
+            "overall_status": "PASS",
+            "fairness_disparity": 0.015,
+            "explainability_method": "SHAP DeepExplainer",
+            "feature_importance": [
+                {"feature": "charge_cycles", "weight": 0.46},
+                {"feature": "fast_charge_ratio", "weight": 0.27},
+                {"feature": "avg_temp_c", "weight": 0.17},
+                {"feature": "mileage_km", "weight": 0.10},
+            ],
+            "checks": [
+                {"name": "SOH Prediction Error", "status": "PASS", "detail": "MAE ≤ 1.2% trên toàn tập kiểm định"},
+                {"name": "Vehicle Line Parity (VF5–VF9)", "status": "PASS", "detail": "Chênh lệch giữa dòng xe = 0.015 (≤ 0.05)"},
+                {"name": "VIN Pseudonymization Check", "status": "PASS", "detail": "Số VIN đã ẩn danh tại VPC"},
+            ],
+        },
+        "vinpearl": {
+            "overall_status": "PASS",
+            "fairness_disparity": 0.031,
+            "explainability_method": "SHAP TreeExplainer",
+            "feature_importance": [
+                {"feature": "lead_time_days", "weight": 0.41},
+                {"feature": "deposit_paid", "weight": 0.29},
+                {"feature": "stay_nights", "weight": 0.18},
+                {"feature": "adr_vnd", "weight": 0.12},
+            ],
+            "checks": [
+                {"name": "ROC-AUC Threshold", "status": "PASS", "detail": "AUC ≥ 0.85 trên tập validation"},
+                {"name": "Site Fairness (Nha Trang / PQ)", "status": "PASS", "detail": "Disparity = 0.031 (≤ 0.05)"},
+                {"name": "Customer PII Exclusion", "status": "PASS", "detail": "Không sử dụng SĐT/Email khách"},
+            ],
+        },
+    }
+    models = db.all("SELECT m.id, m.rai_scorecard_json, w.pnl FROM models m JOIN workspaces w ON w.id = m.workspace_id")
+    for m in models:
+        if not m.get("rai_scorecard") or m.get("rai_scorecard") == {}:
+            card = rai_by_task.get(str(m["pnl"]).lower(), rai_by_task["gsm"])
+            db.run("UPDATE models SET rai_scorecard_json = ? WHERE id = ?", (json.dumps(card, ensure_ascii=False), m["id"]))
+
+    # 3. Seed Training Jobs / Experiments if empty
+    if db.one("SELECT COUNT(*) AS n FROM training_jobs")["n"] == 0:  # type: ignore[index]
+        jobs = [
+            (
+                "job-gsm-01", "ws-gsm", "exp-gsm-demand-baseline-v3", "ds-gsm-trips", "nb-gsm-train",
+                "XGBoost 2.1", "python-3.12 · xgboost-2.1 · sklearn-1.5",
+                {"max_depth": 5, "learning_rate": 0.08, "n_estimators": 300},
+                {"rmse": 4.82, "mape": 0.068, "r2": 0.87}, rai_by_task["gsm"],
+                "succeeded", 18.4, "m-gsm-v3", "u-gsm-an", _ago(12),
+            ),
+            (
+                "job-gsm-02", "ws-gsm", "exp-gsm-demand-weather-v4", "ds-gsm-trips", "nb-gsm-train",
+                "XGBoost 2.1", "python-3.12 · xgboost-2.1 · sklearn-1.5",
+                {"max_depth": 7, "learning_rate": 0.04, "n_estimators": 520, "weather_lag_h": 3},
+                {"rmse": 4.15, "mape": 0.054, "r2": 0.91}, rai_by_task["gsm"],
+                "succeeded", 26.7, "m-gsm-v4", "u-gsm-an", _ago(3),
+            ),
+            (
+                "job-vf-01", "ws-vinfast", "exp-vf-bms-soh-v2", "ds-vf-bms", "nb-vf-soh",
+                "PyTorch 2.4", "python-3.12 · torch-2.4 · cuda-12.1",
+                {"epochs": 40, "batch_size": 256, "learning_rate": 0.001},
+                {"mae_pct": 0.88, "r2": 0.94}, rai_by_task["vinfast"],
+                "succeeded", 41.2, "m-vf-v2", "u-vf-lead", _ago(8),
+            ),
+            (
+                "job-vp-01", "ws-vinpearl", "exp-vp-cancel-risk-v2", "ds-vp-book", "nb-vp-cancel",
+                "LightGBM 4.3", "python-3.12 · lightgbm-4.3 · sklearn-1.5",
+                {"num_leaves": 31, "learning_rate": 0.05, "n_estimators": 400},
+                {"auc": 0.88, "f1": 0.81}, rai_by_task["vinpearl"],
+                "succeeded", 15.8, "m-vp-v2", "u-vp-lead", _ago(6),
+            ),
+        ]
+        for j in jobs:
+            db.run(
+                "INSERT INTO training_jobs (id, workspace_id, name, dataset_id, notebook_id, framework, environment, hyperparams_json, metrics_json, rai_scorecard_json, status, duration_s, registered_model_id, created_by, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (j[0], j[1], j[2], j[3], j[4], j[5], j[6], json.dumps(j[7]), json.dumps(j[8]), json.dumps(j[9], ensure_ascii=False), j[10], j[11], j[12], j[13], j[14]),
+            )
+        db.run("UPDATE models SET training_job_id = 'job-gsm-01' WHERE id = 'm-gsm-v3' AND training_job_id IS NULL")
+        db.run("UPDATE models SET training_job_id = 'job-gsm-02' WHERE id = 'm-gsm-v4' AND training_job_id IS NULL")
+        db.run("UPDATE models SET training_job_id = 'job-vf-01' WHERE id = 'm-vf-v2' AND training_job_id IS NULL")
+        db.run("UPDATE models SET training_job_id = 'job-vp-01' WHERE id = 'm-vp-v2' AND training_job_id IS NULL")
+
+    # 4. Seed realistic Data Drift PSI on GSM endpoint so Analytics immediately showcases Drift -> Retrain loop
+    db.run(
+        "UPDATE endpoints SET data_drift_psi = 0.24, error_rate_pct = 0.35 WHERE id = 'ep-gsm-demand' AND data_drift_psi = 0.08"
+    )
+

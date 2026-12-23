@@ -16,6 +16,7 @@ from app.db import Database, hash_password, new_id, now_iso, verify_password
 from app.guardrails.input_rails import InputGuardrailPipeline
 from app.guardrails.output_rails import OutputGuardrailPipeline
 from app.models import (
+    BatchPredictRequest,
     CellExecuteRequest,
     CopilotRequest,
     DatasetCreate,
@@ -33,6 +34,8 @@ from app.models import (
     ProposalReview,
     RegisterRequest,
     TraceReviewRequest,
+    TrafficSplitUpdate,
+    TrainingJobCreate,
     UserCreate,
     WorkspaceCreate,
     WorkspaceUpdate,
@@ -420,20 +423,192 @@ def create_dataset(
 
 
 # =============================================================================
-# PAGE 2: MODELS
+# DATASET QUALITY & SAMPLE PREVIEW (DATA ENGINEER + BUSINESS ANALYST)
+# =============================================================================
+@app.post("/api/workspaces/{ws_id}/datasets/{ds_id}/validate")
+def validate_dataset(ws_id: str, ds_id: str, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    require_ws_access(ws_id, user)
+    ds = db.one("SELECT * FROM datasets WHERE id = ? AND workspace_id = ?", (ds_id, ws_id))
+    if not ds:
+        raise HTTPException(status_code=404, detail="Không tìm thấy dataset.")
+    cols = ds.get("columns") or []
+    sample_rows = []
+    for i in range(1, 5):
+        row: dict[str, Any] = {}
+        for idx, c in enumerate(cols):
+            cname = c.get("name", f"col_{idx}")
+            ctype = str(c.get("type", "string")).lower()
+            if "int" in ctype:
+                row[cname] = (i * 7 + idx * 3) % 24 if "hour" in cname else i * 10 + idx
+            elif "float" in ctype or "num" in ctype or "double" in ctype:
+                row[cname] = round(12.4 + i * 3.1 + idx * 0.7, 2)
+            elif "bool" in ctype:
+                row[cname] = i % 2 == 0
+            else:
+                row[cname] = f"{cname[:4]}_{100 + i}"
+        sample_rows.append(row)
+    null_pct = float(ds.get("null_rate_pct", 0.4))
+    freshness = str(ds.get("freshness", "fresh"))
+    checks = [
+        {"name": "Schema Completeness", "status": "PASS" if len(cols) > 0 else "WARN", "detail": f"{len(cols)} cột hợp lệ, đúng kiểu dữ liệu."},
+        {"name": "Missing / Null Rate", "status": "PASS" if null_pct <= 5.0 else "FAIL", "detail": f"Tỷ lệ Null = {null_pct:.1f}% (ngưỡng ≤ 5.0%)."},
+        {"name": "Data Freshness", "status": "PASS" if freshness == "fresh" else "WARN", "detail": "Dữ liệu cập nhật gần đây (Fresh)." if freshness == "fresh" else "Dữ liệu cũ (Stale) — nên sync lại trước khi retrain."},
+        {"name": "PII Governance", "status": "PASS", "detail": f"Mức phân loại PII: {ds['pii_level']}."},
+    ]
+    return {
+        "dataset_id": ds_id,
+        "name": ds["name"],
+        "version": ds.get("version", "v1.0"),
+        "null_rate_pct": null_pct,
+        "freshness": freshness,
+        "quality_score": round(max(65.0, 99.2 - null_pct * 3.0 - (4.0 if freshness != "fresh" else 0.0)), 1),
+        "checks": checks,
+        "sample_rows": sample_rows,
+    }
+
+
+# =============================================================================
+# PAGE 2: MODELS + TRAINING JOBS (EXPERIMENTS & LINEAGE)
 # =============================================================================
 @app.get("/api/workspaces/{ws_id}/models")
 def list_models(ws_id: str, user: dict[str, Any] = Depends(get_current_user)) -> list[dict[str, Any]]:
     require_ws_access(ws_id, user)
     return db.all(
-        "SELECT m.*, u.name AS author_name, d.name AS dataset_name, n.title AS notebook_title "
+        "SELECT m.*, u.name AS author_name, d.name AS dataset_name, d.version AS dataset_version, "
+        "n.title AS notebook_title, n.environment AS notebook_env, n.code_version AS notebook_version, "
+        "j.name AS training_job_name, "
+        "(SELECT e.name FROM endpoints e WHERE e.model_id = m.id AND e.status = 'active' LIMIT 1) AS endpoint_name "
         "FROM models m "
         "LEFT JOIN users u ON u.id = m.created_by "
         "LEFT JOIN datasets d ON d.id = m.dataset_id "
         "LEFT JOIN notebooks n ON n.id = m.notebook_id "
+        "LEFT JOIN training_jobs j ON j.id = m.training_job_id "
         "WHERE m.workspace_id = ? ORDER BY m.name ASC, m.version DESC",
         (ws_id,),
     )
+
+
+def _register_model_from_job(ws_id: str, job: dict[str, Any], user: dict[str, Any], custom_name: str | None = None) -> dict[str, Any]:
+    template = db.one("SELECT * FROM models WHERE workspace_id = ? ORDER BY version DESC LIMIT 1", (ws_id,))
+    base_name = (custom_name or (template["name"] if template else "vsf-ml-model")).strip()
+    max_v = db.one("SELECT COALESCE(MAX(version), 0) AS mv FROM models WHERE workspace_id = ? AND name = ?", (ws_id, base_name))
+    next_v = int(max_v["mv"] if max_v else 0) + 1
+    mid = new_id("m")
+    ts = now_iso()
+    input_schema = template["input_schema"] if template else [{"name": "x1", "label": "Feature 1", "min": 0, "max": 100, "step": 1, "default": 10}]
+    weights = template["weights"] if template else {"type": "linear", "target": "score", "bias": 10.0, "coef": {"x1": 1.2}}
+    task = template["task"] if template else "Regression"
+    db.run(
+        "INSERT INTO models (id, workspace_id, name, version, framework, task, description, dataset_id, notebook_id, training_job_id, stage, metrics_json, rai_scorecard_json, input_schema_json, weights_json, created_by, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?, 'staging', ?,?,?,?,?,?)",
+        (
+            mid,
+            ws_id,
+            base_name,
+            next_v,
+            job["framework"],
+            task,
+            f"Huấn luyện từ Training Job '{job['name']}' (hyperparams: {json.dumps(job.get('hyperparams') or {})}).",
+            job.get("dataset_id"),
+            job.get("notebook_id"),
+            job["id"],
+            json.dumps(job.get("metrics") or {}, ensure_ascii=False),
+            json.dumps(job.get("rai_scorecard") or {}, ensure_ascii=False),
+            json.dumps(input_schema, ensure_ascii=False),
+            json.dumps(weights, ensure_ascii=False),
+            user["id"],
+            ts,
+        ),
+    )
+    db.run("UPDATE training_jobs SET registered_model_id = ? WHERE id = ?", (mid, job["id"]))
+    db.audit(user["id"], "MODEL_REGISTERED_FROM_JOB", {"model_id": mid, "name": base_name, "version": next_v, "job_id": job["id"]}, ws_id)
+    return db.one("SELECT * FROM models WHERE id = ?", (mid,))  # type: ignore[return-value]
+
+
+@app.get("/api/workspaces/{ws_id}/jobs")
+def list_training_jobs(ws_id: str, user: dict[str, Any] = Depends(get_current_user)) -> list[dict[str, Any]]:
+    require_ws_access(ws_id, user)
+    return db.all(
+        "SELECT j.*, u.name AS author_name, d.name AS dataset_name, d.version AS dataset_version, "
+        "n.title AS notebook_title, m.name AS registered_model_name, m.version AS registered_model_version "
+        "FROM training_jobs j "
+        "LEFT JOIN users u ON u.id = j.created_by "
+        "LEFT JOIN datasets d ON d.id = j.dataset_id "
+        "LEFT JOIN notebooks n ON n.id = j.notebook_id "
+        "LEFT JOIN models m ON m.id = j.registered_model_id "
+        "WHERE j.workspace_id = ? ORDER BY j.created_at DESC",
+        (ws_id,),
+    )
+
+
+@app.post("/api/workspaces/{ws_id}/jobs")
+def run_training_job(
+    ws_id: str, req: TrainingJobCreate, user: dict[str, Any] = Depends(get_current_user)
+) -> dict[str, Any]:
+    require_ws_access(ws_id, user)
+    jid = new_id("job")
+    ts = now_iso()
+    hp = req.hyperparams or {"max_depth": 6, "learning_rate": 0.05, "n_estimators": 450}
+    lr = float(hp.get("learning_rate", 0.05) or 0.05)
+    depth = int(hp.get("max_depth", 6) or 6)
+    trees = int(hp.get("n_estimators", 450) or 450)
+
+    # Deterministic, hyperparameter-sensitive metric computation so hyperparameter sweeps show real variance
+    score_bonus = max(-0.45, min(0.55, (0.06 - abs(lr - 0.04)) * 6.0 + (7 - abs(depth - 7)) * 0.04 + min(trees, 700) / 3500.0))
+    rmse = round(max(3.45, 4.42 - score_bonus), 2)
+    r2 = round(min(0.96, 0.87 + score_bonus * 0.12), 3)
+    mape = round(max(0.038, rmse / 76.0), 3)
+    metrics = {"rmse": rmse, "mape": mape, "r2": r2}
+
+    fairness = round(max(0.011, 0.028 - score_bonus * 0.01), 3)
+    rai_scorecard = {
+        "overall_status": "PASS" if fairness <= 0.05 and rmse < 5.0 else "WARN",
+        "fairness_disparity": fairness,
+        "explainability_method": "SHAP TreeExplainer",
+        "feature_importance": [
+            {"feature": "primary_time_signal", "weight": 0.38},
+            {"feature": "weather_or_env_factor", "weight": 0.29},
+            {"feature": "historical_rolling_avg", "weight": 0.21},
+            {"feature": "calendar_weekend_flag", "weight": 0.12},
+        ],
+        "checks": [
+            {"name": "Accuracy vs Production Baseline", "status": "PASS" if rmse < 4.82 else "WARN", "detail": f"RMSE = {rmse}, R² = {r2}"},
+            {"name": "Group Fairness Disparity", "status": "PASS" if fairness <= 0.05 else "WARN", "detail": f"Demographic Parity Diff = {fairness} (≤ 0.05)"},
+            {"name": "PII & Leakage Verification", "status": "PASS", "detail": "0 cột PII thô trong tập feature huấn luyện"},
+        ],
+    }
+    duration_s = round(8.5 + trees * 0.03 + depth * 0.6, 1)
+
+    db.run(
+        "INSERT INTO training_jobs (id, workspace_id, name, dataset_id, notebook_id, framework, environment, hyperparams_json, metrics_json, rai_scorecard_json, status, duration_s, created_by, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?, 'succeeded', ?,?,?)",
+        (
+            jid, ws_id, req.name, req.dataset_id, req.notebook_id, req.framework, req.environment,
+            json.dumps(hp, ensure_ascii=False), json.dumps(metrics), json.dumps(rai_scorecard, ensure_ascii=False),
+            duration_s, user["id"], ts,
+        ),
+    )
+    db.audit(user["id"], "TRAINING_JOB_EXECUTED", {"job_id": jid, "name": req.name, "metrics": metrics}, ws_id)
+    job = db.one("SELECT * FROM training_jobs WHERE id = ?", (jid,))
+    assert job
+    if req.auto_register_model:
+        _register_model_from_job(ws_id, job, user, custom_name=req.model_name)
+        job = db.one("SELECT * FROM training_jobs WHERE id = ?", (jid,))
+        assert job
+    return job
+
+
+@app.post("/api/workspaces/{ws_id}/jobs/{job_id}/register")
+def register_job_model(
+    ws_id: str, job_id: str, user: dict[str, Any] = Depends(get_current_user)
+) -> dict[str, Any]:
+    require_ws_access(ws_id, user)
+    job = db.one("SELECT * FROM training_jobs WHERE id = ? AND workspace_id = ?", (job_id, ws_id))
+    if not job:
+        raise HTTPException(status_code=404, detail="Không tìm thấy Training Job.")
+    if job.get("registered_model_id"):
+        return db.one("SELECT * FROM models WHERE id = ?", (job["registered_model_id"],))  # type: ignore[return-value]
+    return _register_model_from_job(ws_id, job, user)
 
 
 # =============================================================================
@@ -486,7 +661,7 @@ def update_notebook(
         raise HTTPException(status_code=404, detail="Không tìm thấy notebook.")
     ts = now_iso()
     db.run(
-        "UPDATE notebooks SET title = ?, description = ?, cells_json = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+        "UPDATE notebooks SET title = ?, description = ?, cells_json = ?, code_version = code_version + 1, updated_by = ?, updated_at = ? WHERE id = ?",
         (
             req.title,
             req.description,
@@ -664,6 +839,98 @@ def test_endpoint_predict(
     }
 
 
+@app.post("/api/workspaces/{ws_id}/endpoints/{ep_id}/batch-predict")
+def batch_endpoint_predict(
+    ws_id: str, ep_id: str, req: BatchPredictRequest, user: dict[str, Any] = Depends(get_current_user)
+) -> dict[str, Any]:
+    require_ws_access(ws_id, user)
+    ep = db.one(
+        "SELECT e.*, m.input_schema_json, m.weights_json, m.name AS model_name, m.version AS model_version "
+        "FROM endpoints e JOIN models m ON m.id = e.model_id "
+        "WHERE e.id = ? AND e.workspace_id = ?",
+        (ep_id, ws_id),
+    )
+    if not ep:
+        raise HTTPException(status_code=404, detail="Không tìm thấy endpoint inference.")
+    if ep["status"] != "active":
+        raise HTTPException(status_code=400, detail="Endpoint hiện đang tạm ngừng.")
+
+    t0 = time.perf_counter()
+    results = []
+    numeric_preds: list[float] = []
+    for idx, row_in in enumerate(req.rows):
+        try:
+            out = predict(ep["weights"], ep["input_schema"], row_in)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"Dòng #{idx + 1}: {exc}") from exc
+        results.append({"row_index": idx + 1, "inputs": row_in, "output": out})
+        for v in out.values():
+            if isinstance(v, (int, float)):
+                numeric_preds.append(float(v))
+                break
+    latency_ms = round(max(12.0, (time.perf_counter() - t0) * 1000.0 + len(req.rows) * 3.5), 1)
+    ts = now_iso()
+    db.run(
+        "INSERT INTO inference_logs (endpoint_id, workspace_id, model_id, user_id, input_json, output_json, latency_ms, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        (
+            ep_id, ws_id, ep["model_id"], user["id"],
+            json.dumps({"batch_size": len(req.rows)}, ensure_ascii=False),
+            json.dumps({"scored_rows": len(results)}, ensure_ascii=False),
+            latency_ms, ts,
+        ),
+    )
+    return {
+        "endpoint": ep["name"],
+        "model": f"{ep['model_name']} v{ep['model_version']}",
+        "row_count": len(results),
+        "latency_ms": latency_ms,
+        "summary": {
+            "avg": round(sum(numeric_preds) / len(numeric_preds), 2) if numeric_preds else 0,
+            "min": round(min(numeric_preds), 2) if numeric_preds else 0,
+            "max": round(max(numeric_preds), 2) if numeric_preds else 0,
+        },
+        "results": results,
+    }
+
+
+@app.post("/api/workspaces/{ws_id}/endpoints/{ep_id}/traffic")
+def update_endpoint_traffic(
+    ws_id: str, ep_id: str, req: TrafficSplitUpdate, user: dict[str, Any] = Depends(get_current_user)
+) -> dict[str, Any]:
+    _, role = require_ws_access(ws_id, user)
+    if role not in ("lead", "admin"):
+        raise HTTPException(status_code=403, detail="Chỉ Trưởng nhóm hoặc Admin mới được điều chỉnh Traffic Split.")
+    ep = db.one("SELECT * FROM endpoints WHERE id = ? AND workspace_id = ?", (ep_id, ws_id))
+    if not ep:
+        raise HTTPException(status_code=404, detail="Không tìm thấy endpoint.")
+    ts = now_iso()
+    db.run("UPDATE endpoints SET canary_pct = ?, updated_at = ? WHERE id = ?", (req.canary_pct, ts, ep_id))
+    db.audit(user["id"], "ENDPOINT_TRAFFIC_UPDATED", {"endpoint_id": ep_id, "name": ep["name"], "canary_pct": req.canary_pct}, ws_id)
+    return db.one("SELECT * FROM endpoints WHERE id = ?", (ep_id,))  # type: ignore[return-value]
+
+
+@app.post("/api/workspaces/{ws_id}/endpoints/{ep_id}/rollback")
+def rollback_endpoint(ws_id: str, ep_id: str, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    _, role = require_ws_access(ws_id, user)
+    if role not in ("lead", "admin"):
+        raise HTTPException(status_code=403, detail="Chỉ Trưởng nhóm hoặc Admin mới được Rollback Production Endpoint.")
+    ep = db.one("SELECT * FROM endpoints WHERE id = ? AND workspace_id = ?", (ep_id, ws_id))
+    if not ep or not ep.get("previous_model_id"):
+        raise HTTPException(status_code=400, detail="Endpoint chưa có phiên bản Production trước đó để Rollback.")
+    ts = now_iso()
+    prev_mid = ep["previous_model_id"]
+    curr_mid = ep["model_id"]
+    db.run("UPDATE models SET stage = 'archived' WHERE id = ?", (curr_mid,))
+    db.run("UPDATE models SET stage = 'production' WHERE id = ?", (prev_mid,))
+    db.run(
+        "UPDATE endpoints SET model_id = ?, previous_model_id = ?, canary_pct = 100, updated_at = ? WHERE id = ?",
+        (prev_mid, curr_mid, ts, ep_id),
+    )
+    db.audit(user["id"], "ENDPOINT_ROLLBACK", {"endpoint_id": ep_id, "rolled_back_to": prev_mid}, ws_id)
+    return db.one("SELECT * FROM endpoints WHERE id = ?", (ep_id,))  # type: ignore[return-value]
+
+
 # =============================================================================
 # PAGE 5: STATS / ANALYTICS
 # =============================================================================
@@ -685,7 +952,8 @@ def workspace_stats(ws_id: str, user: dict[str, Any] = Depends(get_current_user)
         (ws_id,),
     )
     by_endpoint = db.all(
-        "SELECT e.name, m.name AS model_name, m.version AS model_version, COUNT(l.id) AS calls, "
+        "SELECT e.id AS endpoint_id, e.model_id, e.name, e.canary_pct, e.data_drift_psi, e.error_rate_pct, "
+        "m.name AS model_name, m.version AS model_version, COUNT(l.id) AS calls, "
         "ROUND(AVG(l.latency_ms), 1) AS avg_latency_ms "
         "FROM endpoints e JOIN models m ON m.id = e.model_id "
         "LEFT JOIN inference_logs l ON l.endpoint_id = e.id "
@@ -726,11 +994,15 @@ def workspace_stats(ws_id: str, user: dict[str, Any] = Depends(get_current_user)
 def list_proposals(ws_id: str, user: dict[str, Any] = Depends(get_current_user)) -> list[dict[str, Any]]:
     require_ws_access(ws_id, user)
     return db.all(
-        "SELECT p.*, u1.name AS author_name, u2.name AS reviewer_name, m.name AS model_name, m.version AS model_version "
+        "SELECT p.*, u1.name AS author_name, u2.name AS reviewer_name, "
+        "m.name AS model_name, m.version AS model_version, m.metrics_json AS model_metrics_json, "
+        "m.rai_scorecard_json AS model_rai_scorecard_json, d.name AS model_dataset_name, n.title AS model_notebook_title "
         "FROM proposals p "
         "LEFT JOIN users u1 ON u1.id = p.created_by "
         "LEFT JOIN users u2 ON u2.id = p.reviewed_by "
         "LEFT JOIN models m ON m.id = p.model_id "
+        "LEFT JOIN datasets d ON d.id = m.dataset_id "
+        "LEFT JOIN notebooks n ON n.id = m.notebook_id "
         "WHERE p.workspace_id = ? ORDER BY CASE p.status WHEN 'pending' THEN 0 ELSE 1 END, p.created_at DESC",
         (ws_id,),
     )
@@ -786,18 +1058,21 @@ def review_proposal(
             )
             db.run("UPDATE models SET stage = 'production' WHERE id = ?", (m["id"],))
             ep = db.one(
-                "SELECT e.id FROM endpoints e JOIN models om ON om.id = e.model_id "
+                "SELECT e.id, e.model_id FROM endpoints e JOIN models om ON om.id = e.model_id "
                 "WHERE e.workspace_id = ? AND om.name = ?",
                 (ws_id, m["name"]),
             )
             if ep:
-                db.run("UPDATE endpoints SET model_id = ?, status = 'active', updated_at = ? WHERE id = ?", (m["id"], ts, ep["id"]))
+                db.run(
+                    "UPDATE endpoints SET previous_model_id = ?, model_id = ?, canary_pct = 20, data_drift_psi = 0.06, status = 'active', updated_at = ? WHERE id = ?",
+                    (ep["model_id"], m["id"], ts, ep["id"]),
+                )
             else:
                 db.run(
-                    "INSERT INTO endpoints (id, workspace_id, model_id, name, status, created_at, updated_at) VALUES (?,?,?,?, 'active', ?, ?)",
+                    "INSERT INTO endpoints (id, workspace_id, model_id, name, status, canary_pct, data_drift_psi, created_at, updated_at) VALUES (?,?,?,?, 'active', 100, 0.06, ?, ?)",
                     (new_id("ep"), ws_id, m["id"], f"{m['name']}-prod", ts, ts),
                 )
-            effect = f"Đã cập nhật {m['name']} v{m['version']} lên Production & kích hoạt endpoint Inference."
+            effect = f"Đã triển khai {m['name']} v{m['version']} lên Production (Canary 20%, hỗ trợ Rollback) & reset Data Drift."
         elif m and prop["type"] == "retire_model":
             db.run("UPDATE models SET stage = 'archived' WHERE id = ?", (m["id"],))
             db.run("UPDATE endpoints SET status = 'paused', updated_at = ? WHERE model_id = ?", (ts, m["id"]))

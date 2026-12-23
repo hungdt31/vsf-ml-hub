@@ -188,6 +188,32 @@ export const ProposalsPage: React.FC<{
                     By <strong>{p.author_name}</strong>
                     {p.model_name ? ` · Model: ${p.model_name} v${p.model_version}` : ""}
                   </Typography>
+                  {p.model_name && (p.model_metrics || p.model_rai_scorecard) && (
+                    <Paper variant="outlined" sx={{ mt: 1.25, p: 1.25, borderRadius: "10px", bgcolor: "#FAFBFC" }}>
+                      <Stack direction="row" useFlexGap sx={{ alignItems: "center", flexWrap: "wrap", gap: 0.75 }}>
+                        <Typography variant="caption" sx={{ fontWeight: 700, color: "#006994" }}>
+                          RAI Scorecard &amp; Lineage:
+                        </Typography>
+                        {p.model_rai_scorecard?.overall_status && (
+                          <Chip
+                            size="small"
+                            color={p.model_rai_scorecard.overall_status === "PASS" ? "success" : "warning"}
+                            label={`RAI ${p.model_rai_scorecard.overall_status} (Fairness DP: ${p.model_rai_scorecard.fairness_disparity ?? "—"})`}
+                            sx={{ height: 20, fontSize: 10.5, fontWeight: 700 }}
+                          />
+                        )}
+                        {p.model_metrics &&
+                          Object.entries(p.model_metrics).map(([k, v]) => (
+                            <Chip key={k} size="small" variant="outlined" label={`${k}=${v}`} sx={{ height: 20, fontSize: 10.5, fontFamily: "monospace" }} />
+                          ))}
+                        {p.model_dataset_name && (
+                          <Typography variant="caption" color="text.secondary" sx={{ fontFamily: "monospace", fontSize: 10.5 }}>
+                            Dataset: {p.model_dataset_name} {p.model_notebook_title ? `· NB: ${p.model_notebook_title}` : ""}
+                          </Typography>
+                        )}
+                      </Stack>
+                    </Paper>
+                  )}
                 </Box>
                 <Chip
                   size="small"

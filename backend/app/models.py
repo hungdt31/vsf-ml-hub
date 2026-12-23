@@ -136,6 +136,25 @@ class PredictRequest(BaseModel):
     inputs: dict[str, float] = Field(default_factory=dict)
 
 
+class BatchPredictRequest(BaseModel):
+    rows: list[dict[str, float]] = Field(..., min_length=1, max_length=200)
+
+
+class TrafficSplitUpdate(BaseModel):
+    canary_pct: int = Field(..., ge=10, le=100)
+
+
+class TrainingJobCreate(BaseModel):
+    name: str = Field(..., min_length=3, max_length=120)
+    dataset_id: str | None = None
+    notebook_id: str | None = None
+    framework: str = Field(default="XGBoost 2.1", max_length=60)
+    environment: str = Field(default="python-3.12 · sklearn-1.5 · xgboost-2.1", max_length=120)
+    hyperparams: dict[str, float | int | str] = Field(default_factory=dict)
+    auto_register_model: bool = False
+    model_name: str | None = Field(default=None, max_length=80)
+
+
 class ProposalCreate(BaseModel):
     title: str = Field(..., min_length=4, max_length=160)
     type: ProposalType

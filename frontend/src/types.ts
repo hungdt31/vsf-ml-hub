@@ -52,12 +52,46 @@ export interface Dataset {
   id: string;
   workspace_id: string;
   name: string;
+  version?: string;
+  null_rate_pct?: number;
+  freshness?: "fresh" | "stale";
   description: string;
   source: string;
   row_count: number;
   size_mb: number;
   pii_level: "none" | "pseudonymized" | "restricted";
   columns: { name: string; type: string }[];
+  author_name?: string;
+  created_at: string;
+}
+
+export interface RaiScorecard {
+  overall_status?: "PASS" | "WARN" | "FAIL";
+  fairness_disparity?: number;
+  explainability_method?: string;
+  feature_importance?: { feature: string; weight: number }[];
+  checks?: { name: string; status: string; detail: string }[];
+}
+
+export interface TrainingJob {
+  id: string;
+  workspace_id: string;
+  name: string;
+  dataset_id?: string | null;
+  notebook_id?: string | null;
+  dataset_name?: string | null;
+  dataset_version?: string | null;
+  notebook_title?: string | null;
+  framework: string;
+  environment: string;
+  hyperparams: Record<string, number | string>;
+  metrics: Record<string, number>;
+  rai_scorecard?: RaiScorecard;
+  status: string;
+  duration_s: number;
+  registered_model_id?: string | null;
+  registered_model_name?: string | null;
+  registered_model_version?: number | null;
   author_name?: string;
   created_at: string;
 }
@@ -81,9 +115,18 @@ export interface MLModel {
   description: string;
   stage: "production" | "staging" | "draft" | "archived";
   metrics: Record<string, number>;
+  rai_scorecard?: RaiScorecard;
   input_schema: InputFieldSpec[];
+  dataset_id?: string | null;
   dataset_name?: string;
+  dataset_version?: string;
+  notebook_id?: string | null;
   notebook_title?: string;
+  notebook_env?: string;
+  notebook_version?: number;
+  training_job_id?: string | null;
+  training_job_name?: string | null;
+  endpoint_name?: string | null;
   author_name?: string;
   created_at: string;
 }
@@ -102,6 +145,8 @@ export interface Notebook {
   workspace_id: string;
   title: string;
   description: string;
+  environment?: string;
+  code_version?: number;
   cells: NotebookCell[];
   author_name?: string;
   updated_at: string;
@@ -111,6 +156,10 @@ export interface InferenceEndpoint {
   id: string;
   workspace_id: string;
   model_id: string;
+  previous_model_id?: string | null;
+  canary_pct?: number;
+  data_drift_psi?: number;
+  error_rate_pct?: number;
   name: string;
   status: "active" | "paused";
   model_name: string;
@@ -147,9 +196,14 @@ export interface WorkspaceStats {
   };
   daily_calls: { day: string; calls: number; avg_latency_ms: number }[];
   by_endpoint: {
+    endpoint_id?: string;
+    model_id?: string;
     name: string;
     model_name: string;
     model_version: number;
+    canary_pct?: number;
+    data_drift_psi?: number;
+    error_rate_pct?: number;
     calls: number;
     avg_latency_ms: number | null;
   }[];
@@ -183,6 +237,10 @@ export interface Proposal extends ProposalDraft {
   review_comment?: string | null;
   model_name?: string | null;
   model_version?: number | null;
+  model_metrics?: Record<string, number> | null;
+  model_rai_scorecard?: RaiScorecard | null;
+  model_dataset_name?: string | null;
+  model_notebook_title?: string | null;
   created_at: string;
   reviewed_at?: string | null;
 }
